@@ -106,7 +106,7 @@ async def test_reset_and_hall_debounce(dut):
     await ClockCycles(dut.clk, 60)
     assert (int(dut.uio_out.value) & 1) == (tach_init ^ 1)
 
-    #Manual throttle mode switches uio to inputs
+  #Manual throttle mode switches uio to inputs
     set_ui(dut, hall=0b100, arm=0, manual=1, fault_n=1)
     await ClockCycles(dut.clk, 5)
     assert int(dut.uio_oe.value) == 0x00
@@ -119,10 +119,72 @@ async def test_deadtime_and_commutation(dut):
     await reset_dut(dut)
     cocotb.start_soon(shoot_through_monitor(dut))
 
-    #Run in manual mode at moderate throttle
+#Run in manual mode at moderate throttle
+    dut.uio_in.value = 100
+    set_ui(dut, hall=0b101, dir_in=0, arm=1, manual=1, fault_n=1)
+    await ClockCycles(dut.clk, 5 * CLK_PER_MS)
 
-    # The following assersion is just an example of how to check the output values.
-    # Change it to match the actual expected output of your module:
+    out = int(dut.uo_out.value)
+    assert ((out >> 6) & 1) == 1
+    assert ((out >> 7) & 1) == 0
+
+#Check deadtime on phase A (both H->L and L->H transitions)
+    while (int(dut.uo_out.value) & 0x3) != 0b01:
+        await RisingEdge(dut.clk)
+    while (int(dut.uo_out.value) & 0x3) != 0b00:
+        await RisingEdge(dut.clk)
+
+    deadtime_hl = 0
+    while (int(dut.uo_out.value) & 0x3) == 0b00:
+        deadtime_hl += 1
+        await RisingEdge(dut.clk)
+    assert (int(dut.uo_out.value) & 0x3) == 0b10
+
+    while (int(dut.uo_out.value) & 0x3) != 0b00:
+        await RisingEdge(dut.clk)
+
+    deadtime_lh = 0
+    while (int(dut.uo_out.value) & 0x3) == 0b00:
+        deadtime_lh += 1
+        await RisingEdge(dut.clk)
+    assert (int(dut.uo_out.value) & 0x3) == 0b01
+
+    dut._log.info(f"Measured deadtime: H->L={deadtime_hl} clk, L->H={deadtime_lh} clk")
+    assert deadtime_hl >= 48
+    assert deadtime_lh >= 48
+
+    #Verify all 6 CW commutation steps
+#format: hall_state, pwm_hi_idx, pwm_lo_idx, low_on_idx, float_hi_idx, float_lo_idx
+    cw_table = [
+        (0b101, 0, 1, 3, 4, 5),
+        (0b100, 0, 1, 5, 2, 3),
+        (0b110, 2, 3, 5, 0, 1),
+        (0b010, 2, 3, 1, 4, 5),
+        (0b011, 4, 5, 1, 2, 3),
+        (0b001, 4, 5, 3, 0, 1),
+    ]
+
+    for hall, p_hi, p_lo, lo_on, off_hi, off_lo in cw_table:
+        set_ui(dut, hall=hall, dir_in=0, arm=1, manual=1, fault_n=1)
+        await ClockCycles(dut.clk, 130)
+        hi = await measure_pwm_high(dut)
+        hi_other = lo_on - 1
+
+        assert hi[p_hi] > 100 and hi[p_lo] > 100, f"PWM missing for hall {hall:03b}: {hi}"
+        assert hi[lo_on] == PWM_PERIOD and hi[hi_other] == 0, f"Wrong low phase for hall {hall:03b}: {hi}"
+        assert hi[off_hi] == 0 and hi[off_lo] == 0, f"Floating phase active for hall {hall:03b}: {hi}"
+
+
+@cocotb.test()
+async def test_bootstrap_limit_and_reverse(dut):
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    await reset_dut(dut)
+    cocotb.start_soon(shoot_through_monitor(dut))
+
+    #Max throttle - 255 must still leave off-time for bootstrap cap recharge
+
+    #thee following assersion is just an example of how to check the output values.
+    #Change it to match the actual expected output of your module:
     assert dut.uo_out.value == 50
 
     # Keep testing the module by changing the input values, waiting for

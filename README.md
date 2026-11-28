@@ -1,42 +1,61 @@
 ![](../../workflows/gds/badge.svg) ![](../../workflows/docs/badge.svg) ![](../../workflows/test/badge.svg) ![](../../workflows/fpga/badge.svg)
 
-# Tiny Tapeout Verilog Project Template
+# On-Chip BLDC Motor Controller — 6-Step Sensored BLDC ESC (`tt_um_funtikfor_11_bldc_esc`)
 
-- [Read the documentation for project](docs/info.md)
+My project for **Tiny Tapeout (GF180MCU process, 1x1 tile, 50 MHz clock)** — a hardware 6-step sensored brushless DC (BLDC) motor controller written in plain Verilog-2001.
 
-## What is Tiny Tapeout?
+## Why I built this
 
-Tiny Tapeout is an educational project that aims to make it easier and cheaper than ever to get your digital and analog designs manufactured on a real chip.
+I've been curious for a long time about how speed controllers actually work on the inside, not on the firmware level of some microcontroller, but directly in hardware — on flip-flops and logic gates. When I got the chance to put my own design onto real silicon through Tiny Tapeout I decided to build a full 6-step ESC from scratch.
 
-To learn more and get started, visit https://tinytapeout.com.
+The main idea going forward is to compare this custom chip against a regular off-the-shelf ESC on the exact same test bench with the same motor and power stage. I also want to run it for testing avionics and RC setups to see how hardware deadtime, stall protection and receiver signal loss behave without a single line of C code or interrupts. Everything already spins in simulation, now I'm just waiting for the actual chip so I can probe it with a scope.
 
-## Set up your Verilog project
+## Key Specs
 
-1. Add your Verilog files to the `src` folder.
-2. Edit the [info.yaml](info.yaml) and update information about your project, paying special attention to the `source_files` and `top_module` properties. If you are upgrading an existing Tiny Tapeout project, check out our [online info.yaml migration tool](https://tinytapeout.github.io/tt-yaml-upgrade-tool/).
-3. Edit [docs/info.md](docs/info.md) and add a description of your project.
-4. Adapt the testbench to your design. See [test/README.md](test/README.md) for more information.
+| Parameter | Value |
+| :--- | :--- |
+| Clock frequency | `50 MHz` |
+| PWM carrier frequency | `24.414 kHz` (`50 MHz / 8 / 256`) |
+| Duty cycle clamp | Max `240 / 256` (`93.75%`) so bootstrap capacitors always get recharge time |
+| Hardware deadtime | `50` cycles (`1.0 us`) per phase + shoot-through interlock |
+| Hall glitch filter | `50` cycles (`1.0 us`) debounce |
+| Soft start (Slew Limiter) | `±1` step every 2nd PWM period (`~20.9 ms` ramp from 0 to 255) |
+| Safe reverse | Drops throttle to `0` and waits `>= 2 ms` of coasting without Hall edges before flipping phases |
+| RC PWM control | Valid pulse `800..2200 us`, throttle `1040..2060 us` -> `0..255`, `100 ms` watchdog |
+| Stall protection | Trips after `128 ms` at `duty >= 16` with no rotation, clears on `!arm_en` or `thr_tgt == 0` |
 
-The GitHub action will automatically build the ASIC files using [LibreLane](https://www.zerotoasiccourse.com/terminology/librelane/).
+## Pinout
 
-## Enable GitHub actions to build the results page
+| Pin | Direction | Signal | Description |
+| :--- | :---: | :--- | :--- |
+| `ui_in[0]` | In | `rc_pwm_in` | Standard RC PWM signal from receiver (`1000..2000 us`) |
+| `ui_in[3:1]` | In | `{hall_c, hall_b, hall_a}` | Three 120° Hall sensors |
+| `ui_in[4]` | In | `dir` | Rotation direction (`0` = CW, `1` = CCW) |
+| `ui_in[5]` | In | `arm_en` | Motor arm / enable |
+| `ui_in[6]` | In | `manual_thr` | `0` = RC throttle + telemetry on `uio`, `1` = manual 8-bit throttle via `uio_in` |
+| `ui_in[7]` | In | `fault_n` | External fault from gate driver or current comparator (active low) |
+| `uo_out[5:0]` | Out | `{cl, ch, bl, bh, al, ah}` | 6 gate drive outputs for the 3-phase half-bridge |
+| `uo_out[6]` | Out | `status_run` | Running indicator (`run_en`) |
+| `uo_out[7]` | Out | `status_fault` | Combined fault flag (`any_flt`) |
+| `uio[7:0]` | In (`manual_thr=1`) | `thr_in[7:0]` | Direct unsigned 8-bit throttle `0..255` (`uio_oe = 8'h00`) |
+| `uio[7:0]` | Out (`manual_thr=0`) | `{stall_flt, ramping, dir_pend, dir_cur, err_code[2:0], tach_out}` | Live status telemetry (`uio_oe = 8'hFF`) |
 
-- [Enabling GitHub Pages](https://tinytapeout.com/faq/#my-github-action-is-failing-on-the-pages-part)
+## Fault Codes (`err_code[2:0]`, highest priority first)
 
-## Resources
+| Code | Reason |
+| :---: | :--- |
+| `1` | External fault (`fault_n == 0`) — highest priority |
+| `2` | Hall sensor error (illegal states `3'b000` or `3'b111`) |
+| `3` | RC signal lost (`100 ms` watchdog timeout, active only when `manual_thr == 0`) |
+| `4` | Rotor stall (`stall_flt`) |
+| `0` | All good, no errors |
 
-- [FAQ](https://tinytapeout.com/faq/)
-- [Digital design lessons](https://tinytapeout.com/digital_design/)
-- [Learn how semiconductors work](https://tinytapeout.com/siliwiz/)
-- [Join the community](https://tinytapeout.com/discord)
-- [Build your design locally](https://www.tinytapeout.com/guides/local-hardening/)
+## Running Tests
 
-## What next?
+Before running make sure `PROJECT_SOURCES = project.v` is set in `test/Makefile`.
 
-- [Submit your design to the next shuttle](https://app.tinytapeout.com/).
-- Edit [this README](README.md) and explain your design, how it works, and how to test it.
-- Share your project on your social network of choice:
-  - LinkedIn [#tinytapeout](https://www.linkedin.com/search/results/content/?keywords=%23tinytapeout) [@TinyTapeout](https://www.linkedin.com/company/100708654/)
-  - Mastodon [#tinytapeout](https://chaos.social/tags/tinytapeout) [@matthewvenn](https://chaos.social/@matthewvenn)
-  - X (formerly Twitter) [#tinytapeout](https://twitter.com/hashtag/tinytapeout) [@tinytapeout](https://twitter.com/tinytapeout)
-  - Bluesky [@tinytapeout.com](https://bsky.app/profile/tinytapeout.com)
+```bash
+cd test
+make             # RTL simulation (Icarus Verilog + cocotb)
+make GATES=yes   # Gate-level simulation after synthesis
+gtkwave tb.vcd   # Inspect waveforms

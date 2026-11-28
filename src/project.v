@@ -1,6 +1,6 @@
 /*
- * Copyright (c) 2024 Your Name
- * SPDX-License-Identifier: Apache-2.0
+- Copyright (c) 2024 Your Name
+- SPDX-License-Identifier: Apache-2.0
  */
 
 `default_nettype none
@@ -237,55 +237,6 @@ module tt_um_funtikfor_11_bldc_esc (
     //Keep linter happy XD
     wire _unused = &{ena, rc_sub[11:10], rc_sub[1:0], 1'b0};
 
-
-
-module phase_deadtime #(
-    parameter [5:0] DEADTIME_CYCLES = 6'd50
-) (
-    input  wire clk,
-    input  wire rst_n,
-    input  wire req_h,
-    input  wire req_l,
-    output reg out_h,
-    output reg out_l
-);
-
-    wire want_h = req_h && !req_l;
-    wire want_l = req_l && !req_h;
-
-    reg [5:0] dt_cnt;
-
-    always @(posedge clk) begin
-        if (!rst_n) begin
-            out_h <= 1'b0;
-            out_l <= 1'b0;
-            dt_cnt <= 6'd0;
-        end else if (out_h) begin
-            out_l <= 1'b0;
-            if (!want_h) begin
-                out_h  <= 1'b0;
-                dt_cnt <= DEADTIME_CYCLES - 6'd1;
-            end
-            
-        end else if (out_l) begin
-            out_h <= 1'b0;
-            if (!want_l) begin
-                out_l  <= 1'b0;
-                dt_cnt <= DEADTIME_CYCLES - 6'd1;
-            end
-            
-        end else if (dt_cnt != 6'd0) begin
-            out_h <= 1'b0;
-            out_l <= 1'b0;
-            dt_cnt <= dt_cnt - 6'd1;
-        end else begin
-            out_h <= want_h;
-            out_l <= want_l;
-        end
-    end
-
-endmodule
-
 //Slew limiter (+/-1 every 2nd PWM period) and safe reverse (2ms coast)
 
     reg       slew_half;
@@ -298,6 +249,19 @@ endmodule
             dir_cur <= 1'b0;
             coast_ms <= 2'd0;
         end else begin
+            if (!arm_en || any_flt) begin
+                duty      <= 8'd0;
+                slew_half <= 1'b0;
+            end else if (pwm_end) begin
+                slew_half <= ~slew_half;
+                if (slew_half) begin
+                    if (duty < duty_tgt)
+                        duty <= duty + 8'd1;
+                    else if (duty > duty_tgt)
+                        duty <= duty - 8'd1;
+                end
+            end
+
             if (!arm_en) begin
                 dir_cur  <= dir_in;
                 coast_ms <= 2'd0;
@@ -367,15 +331,51 @@ endmodule
     assign uio_oe = manual_thr ? 8'h00 : 8'hff;
     assign uio_out = manual_thr ? 8'h00 : {stall_flt, ramping, dir_pend, dir_cur, err_code, tach_out};
 
-    endmodule
+endmodule
 
+module phase_deadtime #(
+    parameter [5:0] DEADTIME_CYCLES = 6'd50
+) (
+    input  wire clk,
+    input  wire rst_n,
+    input  wire req_h,
+    input  wire req_l,
+    output reg out_h,
+    output reg out_l
+);
+
+    wire want_h = req_h && !req_l;
+    wire want_l = req_l && !req_h;
+
+    reg [5:0] dt_cnt;
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            out_h <= 1'b0;
+            out_l <= 1'b0;
+            dt_cnt <= 6'd0;
+        end else if (out_h) begin
+            out_l <= 1'b0;
+            if (!want_h) begin
+                out_h  <= 1'b0;
+                dt_cnt <= DEADTIME_CYCLES - 6'd1;
+            end
             
-
-
-
-
-
+        end else if (out_l) begin
+            out_h <= 1'b0;
+            if (!want_l) begin
+                out_l  <= 1'b0;
+                dt_cnt <= DEADTIME_CYCLES - 6'd1;
+            end
             
+        end else if (dt_cnt != 6'd0) begin
+            out_h <= 1'b0;
+            out_l <= 1'b0;
+            dt_cnt <= dt_cnt - 6'd1;
+        end else begin
+            out_h <= want_h;
+            out_l <= want_l;
+        end
+    end
 
-    
-    
+endmodule

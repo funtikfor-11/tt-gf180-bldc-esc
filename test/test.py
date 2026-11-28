@@ -4,6 +4,7 @@
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles
+from cocotb.triggers import ClockCycles, Edge, ReadOnly, RisingEdge
 
 
 CLK_PER_US = 50      
@@ -156,7 +157,7 @@ async def test_deadtime_and_commutation(dut):
     #Verify all 6 CW commutation steps
 #format: hall_state, pwm_hi_idx, pwm_lo_idx, low_on_idx, float_hi_idx, float_lo_idx
     cw_table = [
-        (0b101, 0, 1, 3, 4, 5),
+        (0b101, 0, 1, 3, 4, 5), 
         (0b100, 0, 1, 5, 2, 3),
         (0b110, 2, 3, 5, 0, 1),
         (0b010, 2, 3, 1, 4, 5),
@@ -182,10 +183,138 @@ async def test_bootstrap_limit_and_reverse(dut):
     cocotb.start_soon(shoot_through_monitor(dut))
 
     #Max throttle - 255 must still leave off-time for bootstrap cap recharge
+    dut.uio_in.value = 255
+    set_ui(dut, hall=0b101, dir_in=0, arm=1, manual=1, fault_n=1)
+    await ClockCycles(dut.clk, 23 * CLK_PER_MS)
 
-    #thee following assersion is just an example of how to check the output values.
-    #Change it to match the actual expected output of your module:
-    assert dut.uo_out.value == 50
+    hi = await measure_pwm_high(dut)
+    dut._log.info(f"Max throttle PWM counts: AH={hi[0]}, AL={hi[1]}")
+    assert 1800 <= hi[0] <= 1920
+    assert hi[1] >= 50
 
-    # Keep testing the module by changing the input values, waiting for
-    # one or more clock cycles, and asserting the expected output values.
+    # Test direction change in RC mode so telemetry flags are visible
+    await reset_dut(dut)
+    set_ui(dut, hall=0b101, dir_in=0, arm=1, manual=0, fault_n=1)
+    await ClockCycles(dut.clk, 65)
+    await send_rc_pulse(dut, 1200, hall=0b101, dir_in=0, arm=1)
+    await ClockCycles(dut.clk, 4 * CLK_PER_MS)
+
+    telem = int(dut.uio_out.value)
+    assert ((telem >> 4) & 1) == 0  # dir_cur = CW
+    assert ((telem >> 5) & 1) == 0  # dir_pend = 0
+    assert ((telem >> 6) & 1) == 0  # ramping = 0
+
+    # Request CCW while motor is running
+    set_ui(dut, hall=0b101, dir_in=1, arm=1, manual=0, fault_n=1)
+    await ClockCycles(dut.clk, 10)
+    telem = int(dut.uio_out.value)
+    assert ((telem >> 4) & 1) == 0  # still CW
+    assert ((telem >> 5) & 1) == 1  # dir_pend = 1
+    assert ((telem >> 6) & 1) == 1  # ramping down
+
+    # Keep toggling hall sensors -> controller should coast and delay direction flip
+    for h in [0b100, 0b110, 0b010, 0b011, 0b001, 0b101, 0b100]:
+        set_ui(dut, hall=h, dir_in=1, arm=1, manual=0, fault_n=1)
+        await ClockCycles(dut.clk, 800 * CLK_PER_US)
+
+    telem = int(dut.uio_out.value)
+    assert ((int(dut.uo_out.value) >> 6) & 1) == 0
+    assert ((telem >> 4) & 1) == 0
+    assert ((telem >> 5) & 1) == 1
+
+    # Stop hall transitions for 3ms so coast timer expires and direction flips
+    set_ui(dut, hall=0b101, dir_in=1, arm=1, manual=0, fault_n=1)
+    await ClockCycles(dut.clk, 3 * CLK_PER_MS)
+    telem = int(dut.uio_out.value)
+    assert ((telem >> 4) & 1) == 1
+    assert ((telem >> 5) & 1) == 0
+
+    # Let it ramp back up and verify CCW commutation
+    await ClockCycles(dut.clk, 3 * CLK_PER_MS)
+    hi = await measure_pwm_high(dut)
+    assert hi[2] > 100 and hi[3] > 100
+    assert hi[1] == PWM_PERIOD and hi[0] == 0
+    assert hi[4] == 0 and hi[5] == 0
+
+    # When disarmed, direction switches immediately
+    set_ui(dut, hall=0b101, dir_in=0, arm=0, manual=0, fault_n=1)
+    await ClockCycles(dut.clk, 10)
+    assert ((int(dut.uio_out.value) >> 4) & 1) == 0
+
+
+@cocotb.test()
+async def test_faults_and_stall_latch(dut):
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    await reset_dut(dut)
+    cocotb.start_soon(shoot_through_monitor(dut))
+
+    set_ui(dut, hall=0b101, dir_in=0, arm=1, manual=0, fault_n=1)
+    await ClockCycles(dut.clk, 65)
+
+    # Out-of-range RC pulses should not clear RC timeout
+    await send_rc_pulse(dut, 500, hall=0b101, arm=1)
+    await send_rc_pulse(dut, 2500, hall=0b101, arm=1)
+    assert ((int(dut.uio_out.value) >> 1) & 0x7) == 3
+
+    # Valid 1500us pulse starts the motor
+    await send_rc_pulse(dut, 1500, hall=0b101, arm=1)
+    await ClockCycles(dut.clk, 2 * CLK_PER_MS)
+    assert ((int(dut.uio_out.value) >> 1) & 0x7) == 0
+    assert ((int(dut.uo_out.value) >> 6) & 1) == 1
+
+    # Lose RC signal for >100ms -> watchdog trips
+    await ClockCycles(dut.clk, 50 * CLK_PER_MS)
+    await send_rc_pulse(dut, 500, hall=0b101, arm=1)
+    await ClockCycles(dut.clk, 52 * CLK_PER_MS)
+    assert ((int(dut.uio_out.value) >> 1) & 0x7) == 3
+    assert (int(dut.uo_out.value) & 0x7F) == 0
+    assert ((int(dut.uo_out.value) >> 7) & 1) == 1
+
+    # Invalid hall states (000 and 111) have higher priority than RC fault
+    for bad_hall in [0b000, 0b111]:
+        set_ui(dut, hall=bad_hall, arm=1, manual=0, fault_n=1)
+        await ClockCycles(dut.clk, 65)
+        assert ((int(dut.uio_out.value) >> 1) & 0x7) == 2
+
+    # External fault_n=0 has top priority (err_code 1)
+    set_ui(dut, hall=0b111, arm=1, manual=0, fault_n=0)
+    await ClockCycles(dut.clk, 10)
+    assert ((int(dut.uio_out.value) >> 1) & 0x7) == 1
+    assert (int(dut.uo_out.value) & 0x3F) == 0
+
+    # Clear external and hall faults
+    set_ui(dut, hall=0b101, arm=1, manual=0, fault_n=1)
+    await ClockCycles(dut.clk, 65)
+
+    # Keep sending RC pulses for ~160ms with locked rotor -> stall fault latches
+    for _ in range(8):
+        await send_rc_pulse(dut, 1500, hall=0b101, arm=1)
+        await ClockCycles(dut.clk, 18500 * CLK_PER_US)
+
+    telem = int(dut.uio_out.value)
+    assert ((telem >> 7) & 1) == 1
+    assert ((telem >> 1) & 0x7) == 4
+    assert (int(dut.uo_out.value) & 0x7F) == 0
+
+    # Remains latched while throttle > 0
+    await send_rc_pulse(dut, 1500, hall=0b101, arm=1)
+    await ClockCycles(dut.clk, 100)
+    assert ((int(dut.uio_out.value) >> 7) & 1) == 1
+
+    # Zero throttle clears the latch
+    await send_rc_pulse(dut, 1000, hall=0b101, arm=1)
+    await ClockCycles(dut.clk, 20)
+    telem = int(dut.uio_out.value)
+    assert ((telem >> 7) & 1) == 0
+    assert ((telem >> 1) & 0x7) == 0
+
+    # Trigger stall again and clear via disarming
+    for _ in range(8):
+        await send_rc_pulse(dut, 1500, hall=0b101, arm=1)
+        await ClockCycles(dut.clk, 18500 * CLK_PER_US)
+    assert ((int(dut.uio_out.value) >> 7) & 1) == 1
+
+    set_ui(dut, hall=0b101, arm=0, manual=0, fault_n=1)
+    await ClockCycles(dut.clk, 10)
+    assert ((int(dut.uio_out.value) >> 7) & 1) == 0
+

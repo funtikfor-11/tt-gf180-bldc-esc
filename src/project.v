@@ -186,8 +186,8 @@ module tt_um_example (
     reg [7:0] pwm_cnt;
 
     wire pwm_step = (pwm_div == 3'd7);
-    wire pwm_end  = pwm_step && (pwm_cnt == 8'd255);
-    wire pwm_hi   = (pwm_cnt < duty) && (pwm_cnt < 8'd240);
+    wire pwm_end = pwm_step && (pwm_cnt == 8'd255);
+    wire pwm_hi = (pwm_cnt < duty) && (pwm_cnt < 8'd240);
 
     always @(posedge clk) begin
         if (!rst_n) begin
@@ -199,6 +199,93 @@ module tt_um_example (
                 pwm_cnt <= pwm_cnt + 8'd1;
         end
     end
+
+    //6 step commutation (active freewheeling)
+    wire [2:0] eff_hall = dir_cur ? ~hall_clean : hall_clean;
+
+    reg ah_req, al_req;
+    reg bh_req, bl_req;
+    reg ch_req, cl_req;
+
+    always @(*) begin
+        ah_req = 1'b0;
+        al_req = 1'b0;
+        bh_req = 1'b0;
+        bl_req = 1'b0;
+        ch_req = 1'b0;
+        cl_req = 1'b0;
+
+        if (run_en) begin
+            case (eff_hall)
+                3'b101: begin ah_req = pwm_hi; al_req = !pwm_hi; bl_req = 1'b1; end
+                3'b100: begin ah_req = pwm_hi; al_req = !pwm_hi; cl_req = 1'b1; end
+                3'b110: begin bh_req = pwm_hi; bl_req = !pwm_hi; cl_req = 1'b1; end
+                3'b010: begin bh_req = pwm_hi; bl_req = !pwm_hi; al_req = 1'b1; end
+                3'b011: begin ch_req = pwm_hi; cl_req = !pwm_hi; al_req = 1'b1; end
+                3'b001: begin ch_req = pwm_hi; cl_req = !pwm_hi; bl_req = 1'b1; end
+                default: begin
+                    ah_req = 1'b0;
+                    al_req = 1'b0;
+                    bh_req = 1'b0;
+                    bl_req = 1'b0;
+                    ch_req = 1'b0;
+                    cl_req = 1'b0;
+                end
+            endcase
+        end
+    end
+    //Keep linter happy XD
+    wire _unused = &{ena, rc_sub[11:10], rc_sub[1:0], 1'b0};
+
+
+
+module phase_deadtime #(
+    parameter [5:0] DEADTIME_CYCLES = 6'd50
+) (
+    input  wire clk,
+    input  wire rst_n,
+    input  wire req_h,
+    input  wire req_l,
+    output reg out_h,
+    output reg out_l
+);
+
+    wire want_h = req_h && !req_l;
+    wire want_l = req_l && !req_h;
+
+    reg [5:0] dt_cnt;
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            out_h <= 1'b0;
+            out_l <= 1'b0;
+            dt_cnt <= 6'd0;
+        end else if (out_h) begin
+            out_l <= 1'b0;
+            if (!want_h) begin
+                out_h  <= 1'b0;
+                dt_cnt <= DEADTIME_CYCLES - 6'd1;
+            end
+            
+        end else if (out_l) begin
+            out_h <= 1'b0;
+            if (!want_l) begin
+                out_l  <= 1'b0;
+                dt_cnt <= DEADTIME_CYCLES - 6'd1;
+            end
+            
+        end else if (dt_cnt != 6'd0) begin
+            out_h <= 1'b0;
+            out_l <= 1'b0;
+            dt_cnt <= dt_cnt - 6'd1;
+        end else begin
+            out_h <= want_h;
+            out_l <= want_l;
+        end
+    end
+
+endmodule
+
 //Slew limiter (+/-1 every 2nd PWM period) and safe reverse (2ms coast)
 
     reg       slew_half;
@@ -209,21 +296,80 @@ module tt_um_example (
             duty <= 8'd0;
             slew_half <= 1'b0;
             dir_cur <= 1'b0;
-            coast_ms  <= 2'd0;
+            coast_ms <= 2'd0;
         end else begin
-            if (!arm_en || any_flt) begin
-                duty <= 8'd0;
-                slew_half <= 1'b0;
-            end else if (pwm_end) begin
-                slew_half <= ~slew_half;
-                if (slew_half) begin
-                    if (duty < duty_tgt)
-                        duty <= duty + 8'd1;
-                    else if (duty > duty_tgt)
-                        duty <= duty - 8'd1;
-                end
+            if (!arm_en) begin
+                dir_cur  <= dir_in;
+                coast_ms <= 2'd0;
+            end else if (!dir_pend || (duty != 8'd0) || hall_changed) begin
+                coast_ms <= 2'd0;
+            end else if (coast_ms >= 2'd2) begin
+                dir_cur  <= dir_in;
+                coast_ms <= 2'd0;
+            end else if (tick_1ms) begin
+                coast_ms <= coast_ms + 2'd1;
             end
-//Stall protection 128ms latch
+        end
+    end
+    //Stall protection 128ms latch
+
+            reg [7:0] stall_ms;
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            stall_ms <= 8'd0;
+            stall_flt <= 1'b0;
+        end else if (!arm_en || (thr_tgt == 8'd0)) begin
+            stall_ms <= 8'd0;
+            stall_flt <= 1'b0;
+        end else if (stall_flt) begin
+            stall_ms <= 8'd0;
+        end else if (!run_en || (duty < 8'd16) || hall_changed || dir_pend) begin
+            stall_ms <= 8'd0;
+        end else if (tick_1ms) begin
+            if (stall_ms == 8'd127) begin
+                stall_flt <= 1'b1;
+                stall_ms <= 8'd0;
+            end else begin
+                stall_ms <= stall_ms + 8'd1;
+            end
+        end
+    end
+
+
+
+    //Deadtime blocks (50 clocks = 1us per phase)
+    wire ah_out, al_out;
+    wire bh_out, bl_out;
+    wire ch_out, cl_out;
+
+    phase_deadtime #(.DEADTIME_CYCLES(6'd50)) dt_a (
+        .clk(clk), .rst_n(rst_n),
+        .req_h(ah_req), .req_l(al_req),
+        .out_h(ah_out), .out_l(al_out)
+    );
+
+    phase_deadtime #(.DEADTIME_CYCLES(6'd50)) dt_b (
+        .clk(clk), .rst_n(rst_n),
+        .req_h(bh_req), .req_l(bl_req),
+        .out_h(bh_out), .out_l(bl_out)
+    );
+
+    phase_deadtime #(.DEADTIME_CYCLES(6'd50)) dt_c (
+        .clk(clk), .rst_n(rst_n),
+        .req_h(ch_req), .req_l(cl_req),
+        .out_h(ch_out), .out_l(cl_out)
+    );
+
+    //Output wiring
+            
+    assign uo_out = {any_flt, run_en, cl_out, ch_out, bl_out, bh_out, al_out, ah_out};
+    assign uio_oe = manual_thr ? 8'h00 : 8'hff;
+    assign uio_out = manual_thr ? 8'h00 : {stall_flt, ramping, dir_pend, dir_cur, err_code, tach_out};
+
+    endmodule
+
+            
 
 
 

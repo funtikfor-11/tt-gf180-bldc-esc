@@ -34,16 +34,16 @@ module tt_um_funtikfor_11_bldc_esc (
         end
     end
 
-    wire       rc_in = ui_d2[0];
+    wire rc_in = ui_d2[0];
     wire [2:0] hall_in = ui_d2[3:1]; 
     //hall_c, hall_b, hall_a
     wire       dir_in = ui_d2[4];   
-    // 0=CW,1=CCW
-    wire       arm_en = ui_d2[5];
-    wire       manual_thr = ui_d2[6];   
+    //0=CW,1=CCW
+    wire arm_en = ui_d2[5];
+    wire  manual_thr = ui_d2[6];   
     //0=RC+telemetry, 1=uio_in
-    wire       fault_n = ui_d2[7];   
-    //active low
+    wire fault_n = ui_d2[7];   
+    //Active low
 
 
     // 1us and 1ms ticks from 50 MHz clock
@@ -104,6 +104,27 @@ module tt_um_funtikfor_11_bldc_esc (
         end
     end
 
+    //Hall sector period meter (us between valid Hall edges)
+    reg [15:0] step_us;
+    reg [15:0] last_step_us;
+
+    wire motor_spinning = (last_step_us < 16'd30000);
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            step_us <= 16'hffff;
+            last_step_us <= 16'hffff;
+        end else if (hall_changed) begin
+            last_step_us <= step_us;
+            step_us <= 16'd0;
+        end else if (tick_1us) begin
+            if (step_us != 16'hffff)
+                step_us <= step_us + 16'd1;
+            else
+                last_step_us <= 16'hffff;
+        end
+    end
+
 //RC PWM decoder and also 100ms watchdog
     reg  rc_prev;
     reg [11:0] rc_us;
@@ -123,7 +144,7 @@ module tt_um_funtikfor_11_bldc_esc (
     always @(posedge clk) begin
         if (!rst_n) begin
             rc_prev <= 1'b0;
-            rc_us  <= 12'd0;
+            rc_us <= 12'd0;
             rc_thr <= 8'd0;
             rc_wd_ms <= 7'd0;
             rc_lost  <= 1'b1;
@@ -151,11 +172,12 @@ module tt_um_funtikfor_11_bldc_esc (
             end
         end
     end
-
-    //Main state and the faults
+//Main state, kickstart, active brake and the faults
     reg [7:0] duty;
-    reg   dir_cur;
+    reg dir_cur;
     reg stall_flt;
+    reg [3:0] kick_ms;
+    reg kick_armed;
 
     wire ext_flt = !fault_n;
     wire rc_flt = !manual_thr && rc_lost;
@@ -164,8 +186,30 @@ module tt_um_funtikfor_11_bldc_esc (
 
     wire  dir_pend = (dir_in != dir_cur);
     wire [7:0] thr_tgt  = manual_thr ? uio_d2 : rc_thr;
-    wire [7:0] duty_tgt = dir_pend ? 8'd0 : thr_tgt;
-    wire   ramping  = arm_en && !any_flt && (duty != duty_tgt);
+
+    wire kick_active = arm_en && !any_flt && !dir_pend &&
+                       kick_armed && !motor_spinning &&
+                       (thr_tgt >= 8'd8) && (kick_ms < 4'd12);
+    wire [7:0] kick_thr = (kick_active && (thr_tgt < 8'd96)) ? 8'd96 : thr_tgt;
+
+    wire [7:0] duty_tgt = dir_pend ? 8'd0 : kick_thr;
+    wire ramping  = arm_en && !any_flt && (duty != duty_tgt);
+    wire brake_en = arm_en && !any_flt && !dir_pend &&
+                      (duty == 8'd0) && (thr_tgt == 8'd0) && motor_spinning;
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            kick_ms <= 4'd0;
+            kick_armed <= 1'b1;
+        end else if (!arm_en || (thr_tgt < 8'd8)) begin
+            kick_ms <= 4'd0;
+            kick_armed <= 1'b1;
+        end else if (motor_spinning || (kick_ms >= 4'd12)) begin
+            kick_armed <= 1'b0;
+        end else if (kick_active && tick_1ms) begin
+            kick_ms <= kick_ms + 4'd1;
+        end
+    end
 
     reg [2:0] err_code;
     always @(*) begin
@@ -188,6 +232,8 @@ module tt_um_funtikfor_11_bldc_esc (
     wire pwm_step = (pwm_div == 3'd7);
     wire pwm_end = pwm_step && (pwm_cnt == 8'd255);
     wire pwm_hi = (pwm_cnt < duty) && (pwm_cnt < 8'd240);
+    wire pwm_brake = (pwm_cnt < 8'd64); 
+//25% low-side brake duty
 
     always @(posedge clk) begin
         if (!rst_n) begin
@@ -202,7 +248,41 @@ module tt_um_funtikfor_11_bldc_esc (
 
     //6 step commutation (active freewheeling)
     wire [2:0] eff_hall = dir_cur ? ~hall_clean : hall_clean;
+    //Auto timing advance: 15 deg (<400us/step), 7.5 deg (<1000us/step)
+    wire [15:0] advance_us = (last_step_us < 16'd400)  ? {2'b00, last_step_us[15:2]} :
+                             (last_step_us < 16'd1000) ? {3'b000, last_step_us[15:3]} :
+                                                         16'd0;
+    wire [15:0] adv_thresh = last_step_us - advance_us;
+    wire adv_active = run_en && !dir_pend && !hall_bad &&
+                             (last_step_us >= 16'd80) && (last_step_us < 16'd1000) &&
+                             (step_us >= adv_thresh);
 
+    reg [2:0] next_eff_hall;
+    always @(*) begin
+        if (!dir_cur) begin
+            case (eff_hall)
+                3'b101: next_eff_hall = 3'b100;
+                3'b100: next_eff_hall = 3'b110;
+                3'b110: next_eff_hall = 3'b010;
+                3'b010: next_eff_hall = 3'b011;
+                3'b011: next_eff_hall = 3'b001;
+                3'b001: next_eff_hall = 3'b101;
+                default: next_eff_hall = eff_hall;
+            endcase
+        end else begin
+            case (eff_hall)
+                3'b110: next_eff_hall = 3'b100;
+                3'b100: next_eff_hall = 3'b101;
+                3'b101: next_eff_hall = 3'b001;
+                3'b001: next_eff_hall = 3'b011;
+                3'b011: next_eff_hall = 3'b010;
+                3'b010: next_eff_hall = 3'b110;
+                default: next_eff_hall = eff_hall;
+            endcase
+        end
+    end
+
+    wire [2:0] comm_hall = adv_active ? next_eff_hall : eff_hall;
     reg ah_req, al_req;
     reg bh_req, bl_req;
     reg ch_req, cl_req;
@@ -216,7 +296,7 @@ module tt_um_funtikfor_11_bldc_esc (
         cl_req = 1'b0;
 
         if (run_en) begin
-            case (eff_hall)
+            case (comm_hall)
                 3'b101: begin ah_req = pwm_hi; al_req = !pwm_hi; bl_req = 1'b1; end
                 3'b100: begin ah_req = pwm_hi; al_req = !pwm_hi; cl_req = 1'b1; end
                 3'b110: begin bh_req = pwm_hi; bl_req = !pwm_hi; cl_req = 1'b1; end
@@ -232,6 +312,10 @@ module tt_um_funtikfor_11_bldc_esc (
                     cl_req = 1'b0;
                 end
             endcase
+        end else if (brake_en) begin
+            al_req = pwm_brake;
+            bl_req = pwm_brake;
+            cl_req = pwm_brake;
         end
     end
     //Keep linter happy XD
@@ -239,7 +323,7 @@ module tt_um_funtikfor_11_bldc_esc (
 
 //Slew limiter (+/-1 every 2nd PWM period) and safe reverse (2ms coast)
 
-    reg       slew_half;
+    reg slew_half;
     reg [1:0] coast_ms;
 
     always @(posedge clk) begin
@@ -250,11 +334,11 @@ module tt_um_funtikfor_11_bldc_esc (
             coast_ms <= 2'd0;
         end else begin
             if (!arm_en || any_flt) begin
-                duty      <= 8'd0;
+                duty <= 8'd0;
                 slew_half <= 1'b0;
             end else if (pwm_end) begin
                 slew_half <= ~slew_half;
-                if (slew_half) begin
+                if (slew_half || kick_active) begin
                     if (duty < duty_tgt)
                         duty <= duty + 8'd1;
                     else if (duty > duty_tgt)
@@ -263,12 +347,12 @@ module tt_um_funtikfor_11_bldc_esc (
             end
 
             if (!arm_en) begin
-                dir_cur  <= dir_in;
+                dir_cur <= dir_in;
                 coast_ms <= 2'd0;
             end else if (!dir_pend || (duty != 8'd0) || hall_changed) begin
                 coast_ms <= 2'd0;
             end else if (coast_ms >= 2'd2) begin
-                dir_cur  <= dir_in;
+                dir_cur <= dir_in;
                 coast_ms <= 2'd0;
             end else if (tick_1ms) begin
                 coast_ms <= coast_ms + 2'd1;
@@ -299,8 +383,6 @@ module tt_um_funtikfor_11_bldc_esc (
             end
         end
     end
-
-
 
     //Deadtime blocks (50 clocks = 1us per phase)
     wire ah_out, al_out;
@@ -336,10 +418,10 @@ endmodule
 module phase_deadtime #(
     parameter [5:0] DEADTIME_CYCLES = 6'd50
 ) (
-    input  wire clk,
-    input  wire rst_n,
-    input  wire req_h,
-    input  wire req_l,
+    input wire clk,
+    input wire rst_n,
+    input wire req_h,
+    input wire req_l,
     output reg out_h,
     output reg out_l
 );
@@ -357,14 +439,14 @@ module phase_deadtime #(
         end else if (out_h) begin
             out_l <= 1'b0;
             if (!want_h) begin
-                out_h  <= 1'b0;
+                out_h <= 1'b0;
                 dt_cnt <= DEADTIME_CYCLES - 6'd1;
             end
             
         end else if (out_l) begin
             out_h <= 1'b0;
             if (!want_l) begin
-                out_l  <= 1'b0;
+                out_l <= 1'b0;
                 dt_cnt <= DEADTIME_CYCLES - 6'd1;
             end
             

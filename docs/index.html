@@ -1,1 +1,227 @@
 
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>tt_um_funtikfor_11_bldc_esc - Project Docs</title>
+  <style>
+    body {
+      font-family: Arial, Helvetica, sans-serif;
+      background-color: #fafafa;
+      color: #222;
+      margin: 0;
+      padding: 20px;
+      line-height: 1.5;
+    }
+
+    .wrapper {
+      max-width: 900px;
+      margin: 0 auto;
+      background: #fff;
+      padding: 25px 30px;
+      border: 1px solid #ddd;
+      border-radius: 4px;
+    }
+
+    h1 {
+      margin-top: 0;
+      margin-bottom: 5px;
+      font-size: 26px;
+      color: #111;
+    }
+
+    .badge {
+      display: inline-block;
+      background: #e1ecf4;
+      color: #39739d;
+      padding: 3px 8px;
+      font-size: 12px;
+      font-family: monospace;
+      border-radius: 3px;
+      margin-bottom: 15px;
+    }
+
+    h2 {
+      font-size: 19px;
+      margin-top: 30px;
+      margin-bottom: 12px;
+      border-bottom: 1px solid #eee;
+      padding-bottom: 5px;
+      color: #333;
+    }
+
+    p {
+      margin-top: 0;
+      margin-bottom: 12px;
+    }
+
+    ul {
+      padding-left: 20px;
+      margin-bottom: 16px;
+    }
+
+    li {
+      margin-bottom: 6px;
+    }
+
+    code {
+      background-color: #f1f1f1;
+      padding: 2px 5px;
+      border-radius: 3px;
+      font-family: Consolas, Monaco, monospace;
+      font-size: 13px;
+      color: #c7254e;
+    }
+
+    .note-box {
+      background-color: #fff8e5;
+      border-left: 3px solid #f0ad4e;
+      padding: 10px 15px;
+      margin: 20px 0;
+      font-size: 14px;
+    }
+
+    /* screenshot grid */
+    .gallery {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 15px;
+      margin-top: 15px;
+    }
+
+    .img-card {
+      width: 48%;
+      border: 1px solid #ccc;
+      background: #f9f9f9;
+      padding: 8px;
+      box-sizing: border-box;
+    }
+
+    .img-card img {
+      width: 100%;
+      height: auto;
+      display: block;
+      border: 1px solid #eee;
+    }
+
+    .img-caption {
+      font-size: 12px;
+      color: #555;
+      margin-top: 8px;
+      word-break: break-word;
+    }
+
+    .img-caption b {
+      color: #000;
+      font-family: monospace;
+    }
+
+    /* single column on mobile */
+    @media (max-width: 650px) {
+      .img-card {
+        width: 100%;
+      }
+    }
+  </style>
+</head>
+<body>
+
+<div class="wrapper">
+  <div class="badge">GF180MCU | 50 MHz | Tiny Tapeout</div>
+  <h1>tt_um_funtikfor_11_bldc_esc</h1>
+  <p style="color: #555; font-size: 15px;">
+    Hardware implementation of a sensorless 6-step BLDC motor ESC using back-EMF zero-crossing detection. 
+    Built for the GF180MCU process at 50 MHz clock (repo: <code>funtikfor-11/tt-gf180-bldc-esc</code>).
+  </p>
+
+  <h2>Overview &amp; Main Blocks</h2>
+  <p>The design handles basic sensorless commutation and throttle PWM generation without external hall sensors:</p>
+  <ul>
+    <li><b>Commutation logic:</b> tracks the current 6-step state via <code>step_idx</code> and outputs PWM signals (<code>pwm_step</code>).</li>
+    <li><b>Throttle control:</b> speed/duty cycle is controlled using <code>manual_thr</code> input.</li>
+    <li><b>FSM &amp; Protections:</b> internal state machine (<code>state</code>) with active-low fault handling (<code>fault_n</code>) mapped to standard Tiny Tapeout pins (<code>rst_n</code>, <code>uo_out</code>, <code>uio_in</code>).</li>
+  </ul>
+
+  <h2>Simulation &amp; CI Status</h2>
+  <ul>
+    <li>Ran both RTL and post-synthesis gate-level simulations.</li>
+    <li>Checked commutation switching in Surfer (saved window from 2500 &micro;s to 2900 &micro;s in <code>waveform.png</code>).</li>
+    <li>All main GitHub Actions workflows (<code>docs</code>, <code>test</code>, <code>gds</code>) are passing on <code>main</code>.</li>
+  </ul>
+
+  <h2>GDS Layout &amp; FPGA Synthesis</h2>
+  <ul>
+    <li><b>ASIC Layout:</b> final GDSII render generated via OpenLane/TinyTapeout flow (<code>gds_render.png</code>).</li>
+    <li><b>FPGA Target:</b> synthesized bitstream for iCE40UP5K using the <code>fpga</code> workflow (run #2, commit <code>420694b4fb4947f9d5a12be2337e4ed17df580e6</code>).</li>
+  </ul>
+
+  <h2>FPGA Test Bench Notes</h2>
+  <p>Tested the bitstream on the remote FPGA setup:</p>
+  <ul>
+    <li>On <code>board/fpga-4</code>, the project didn't show up in the dropdown list yet (it defaulted to <code>tt_um_factory_test</code>).</li>
+    <li>Switched to <code>ps1.fpgas.online/fpgas/pi2.html</code> to upload the bitstream manually and debug pin states over SSH.</li>
+  </ul>
+
+  <div class="note-box">
+    <b>Note:</b> Pin mappings and full register descriptions are still in <code>src/project.v</code> and <code>info.yaml</code> — will add a separate pinout table here later.
+  </div>
+
+  <h2>Screenshots &amp; Captures</h2>
+  <!-- TODO: add modal to enlarge images on click -->
+  <div class="gallery">
+    <div class="img-card">
+      <a href="gds_render.png" target="_blank"><img src="gds_render.png" alt="GDS Layout"></a>
+      <div class="img-caption">
+        <b>docs/gds_render.png</b><br>
+        Final GF180MCU GDS render from the green <code>gds</code> action.
+      </div>
+    </div>
+
+    <div class="img-card">
+      <a href="waveform.png" target="_blank"><img src="waveform.png" alt="Surfer Waveforms"></a>
+      <div class="img-caption">
+        <b>docs/waveform.png</b><br>
+        Surfer trace (2500 &micro;s &ndash; 2900 &micro;s) showing step transitions.
+      </div>
+    </div>
+
+    <div class="img-card">
+      <a href="fpga_main.png" target="_blank"><img src="fpga_main.png" alt="FPGA Main"></a>
+      <div class="img-caption">
+        <b>docs/fpga_main.png</b><br>
+        Remote bench main panel during testing.
+      </div>
+    </div>
+
+    <div class="img-card">
+      <a href="fpga_all_pins.png" target="_blank"><img src="fpga_all_pins.png" alt="FPGA Pins"></a>
+      <div class="img-caption">
+        <b>docs/fpga_all_pins.png</b><br>
+        All I/O pins view on the remote FPGA interface.
+      </div>
+    </div>
+
+    <div class="img-card">
+      <a href="fpga_without_67.png" target="_blank"><img src="fpga_without_67.png" alt="FPGA test 2"></a>
+      <div class="img-caption">
+        <b>docs/fpga_without_67.png</b><br>
+        Test run with pins 6 and 7 excluded.
+      </div>
+    </div>
+
+    <div class="img-card">
+      <a href="github_tests.png" target="_blank"><img src="github_tests.png" alt="CI Status"></a>
+      <div class="img-caption">
+        <b>docs/github_tests.png</b><br>
+        GitHub Actions check results on main branch.
+      </div>
+    </div>
+  </div>
+
+  <p style="margin-top: 30px; font-size: 12px; color: #888; text-align: center;">
+    Updated for Tiny Tapeout GF180 &bull; <a href="https://github.com/funtikfor-11/tt-gf180-bldc-esc" style="color: #39739d;">GitHub Repo</a>
+  </p>
+</div>
+
+</body>
+</html>

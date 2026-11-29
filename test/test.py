@@ -117,7 +117,8 @@ async def test_hall_debounce_and_tach(dut):
 @cocotb.test()
 async def test_commutation_deadtime_and_bootstrap_cap(dut):
     await init_dut(dut)
-dut.uio_in.value = 255
+
+    dut.uio_in.value = 255
     #step thru all 6 cw hall states and verify active legs + deadtime
     cw_seq = [
         (0b101, "ah", "bl"),
@@ -279,3 +280,96 @@ async def test_safe_reverse_and_telemetry(dut):
     assert ((telem >> 5) & 1) == 0, "dir_pend should be 0"
 
     #request reverse while spinning > dir_pend goes high until duty=0 + 2ms coast
+    dut.ui_in.value = make_ui(rc=0, hall=0b101, dir_in=1, arm=1, manual=0, fault_n=1)
+    await ClockCycles(dut.clk, 100)
+    telem = int(dut.uio_out.value)
+    assert ((telem >> 5) & 1) == 1, "dir_pend didnt assert on reverse request"
+
+    #keep rc alive while ramping down and coasting
+    await send_rc_pulse(dut, pulse_us=1600, hall=0b101, dir_in=1, arm=1)
+    await ClockCycles(dut.clk, 450000)
+    await send_rc_pulse(dut, pulse_us=1600, hall=0b101, dir_in=1, arm=1)
+    await ClockCycles(dut.clk, 300000)
+
+    telem = int(dut.uio_out.value)
+    assert ((telem >> 4) & 1) == 1, "dir_cur didnt switch to 1 after coast"
+    assert ((telem >> 5) & 1) == 0, "dir_pend should clear after direction change"
+
+    #with dir_cur=1 and hall=101, eff_hall=010 (B->A) so al_out must be active
+    s = decode_uo(int(dut.uo_out.value))
+    assert s["run"] == 1 and s["al"] == 1, "wrong commutation after reverse"
+
+
+@cocotb.test()
+async def test_rc_pwm_and_watchdog(dut):
+    await init_dut(dut)
+
+    dut.ui_in.value = make_ui(rc=0, hall=0b101, dir_in=0, arm=1, manual=0, fault_n=1)
+    await ClockCycles(dut.clk, 100)
+
+#before any rc frame arrives err_code must be 3 (rc lost)
+    err = (int(dut.uio_out.value) >> 1) & 0x7
+    assert err == 3 and decode_uo(int(dut.uo_out.value))["flt"] == 1
+
+    #invalid 500us pulse must be ignored
+    await send_rc_pulse(dut, pulse_us=500, hall=0b101, dir_in=0, arm=1)
+    err = (int(dut.uio_out.value) >> 1) & 0x7
+    assert err == 3
+
+    #valid 1560us pulse clears rc fault and starts motor
+    await send_rc_pulse(dut, pulse_us=1560, hall=0b101, dir_in=0, arm=1)
+    await ClockCycles(dut.clk, 150000)
+    err = (int(dut.uio_out.value) >> 1) & 0x7
+    assert err == 0
+    assert decode_uo(int(dut.uo_out.value))["run"] == 1
+
+    #wait >100ms with no rc pulses so watchdog shuts bridge down
+    for _ in range(21):
+        await ClockCycles(dut.clk, 250000)
+
+    uo = int(dut.uo_out.value)
+    err = (int(dut.uio_out.value) >> 1) & 0x7
+    assert err == 3, f"watchdog didnt set err_code=3, got {err}"
+    assert decode_uo(uo)["flt"] == 1 and decode_uo(uo)["run"] == 0
+    assert (uo & 0x3F) == 0
+
+
+@cocotb.test()
+async def test_faults_and_stall_latch(dut):
+    await init_dut(dut)
+
+    dut.uio_in.value = 80
+    dut.ui_in.value = make_ui(hall=0b101, dir_in=0, arm=1, manual=1, fault_n=1)
+    await ClockCycles(dut.clk, 150000)
+    assert decode_uo(int(dut.uo_out.value))["run"] == 1
+
+#external fault_n=0 must kill outputs immediately
+    dut.ui_in.value = make_ui(hall=0b101, dir_in=0, arm=1, manual=1, fault_n=0)
+    await ClockCycles(dut.clk, 10)
+    uo = int(dut.uo_out.value)
+    assert decode_uo(uo)["flt"] == 1 and (uo & 0x3F) == 0
+
+    #recover and test invalid hall 000 fault
+    dut.ui_in.value = make_ui(hall=0b101, dir_in=0, arm=1, manual=1, fault_n=1)
+    await ClockCycles(dut.clk, 150000)
+    dut.ui_in.value = make_ui(hall=0b000, dir_in=0, arm=1, manual=1, fault_n=1)
+    await ClockCycles(dut.clk, 70)
+    uo = int(dut.uo_out.value)
+    assert decode_uo(uo)["flt"] == 1 and (uo & 0x3F) == 0
+
+    # check 128ms stall latch  
+    dut.ui_in.value = make_ui(hall=0b101, dir_in=0, arm=1, manual=1, fault_n=1)
+    await ClockCycles(dut.clk, 70)
+    for _ in range(28):
+        await ClockCycles(dut.clk, 250000)
+
+    uo = int(dut.uo_out.value)
+    assert decode_uo(uo)["flt"] == 1 and decode_uo(uo)["run"] == 0
+    assert (uo & 0x3F) == 0
+
+    #zeroing throttle resets stall latch
+    dut.uio_in.value = 0
+    await ClockCycles(dut.clk, 100)
+    dut.uio_in.value = 80
+    await ClockCycles(dut.clk, 150000)
+    assert decode_uo(int(dut.uo_out.value))["run"] == 1

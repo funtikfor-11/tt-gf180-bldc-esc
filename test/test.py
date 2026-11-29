@@ -117,3 +117,165 @@ async def test_hall_debounce_and_tach(dut):
 @cocotb.test()
 async def test_commutation_deadtime_and_bootstrap_cap(dut):
     await init_dut(dut)
+dut.uio_in.value = 255
+    #step thru all 6 cw hall states and verify active legs + deadtime
+    cw_seq = [
+        (0b101, "ah", "bl"),
+        (0b100, "ah", "cl"),
+        (0b110, "bh", "cl"),
+        (0b010, "bh", "al"),
+        (0b011, "ch", "al"),
+        (0b001, "ch", "bl"),
+    ]
+
+    for hall_code, hi_key, lo_key in cw_seq:
+        dut.ui_in.value = make_ui(hall=hall_code, dir_in=0, arm=1, manual=1, fault_n=1)
+        #wait 4ms per sector so duty ramps up all the way
+        for _ in range(200):
+            await ClockCycles(dut.clk, 1000)
+            assert_no_shoot_through(int(dut.uo_out.value))
+
+        #sample 1 pwm period to make sure expected FETs actually fire
+        saw_hi = 0
+        saw_lo = 0
+        for _ in range(2048):
+            await ClockCycles(dut.clk, 1)
+            uo = int(dut.uo_out.value)
+            assert_no_shoot_through(uo)
+            s = decode_uo(uo)
+            assert s["run"] == 1
+            assert s["flt"] == 0
+            if s[hi_key]:
+                saw_hi += 1
+            if s[lo_key]:
+                saw_lo += 1
+
+        assert saw_hi > 0, f"no high-side pulses on {hi_key} for hall {hall_code:03b}"
+        assert saw_lo > 1900, f"low-side {lo_key} not held on for hall {hall_code:03b}"
+
+    #duty is saturated at 255 now, check 240/256 bootstrap cap on phase C
+    duty_c = await measure_pwm_duty(dut, bit_idx=4, cycles=4096)
+    assert 0.90 <= duty_c <= 0.95, f"bootstrap cap broken, duty={duty_c:.3f}"
+
+    #also check ~1us (50 clks) deadtime gap on phase C falling edge
+    prev_ch = (int(dut.uo_out.value) >> 4) & 1
+    dt_clks = None
+    for _ in range(3000):
+        await ClockCycles(dut.clk, 1)
+        s = decode_uo(int(dut.uo_out.value))
+        assert_no_shoot_through(int(dut.uo_out.value))
+        if prev_ch == 1 and s["ch"] == 0:
+            dt_clks = 0
+        elif dt_clks is not None:
+            if s["cl"] == 0:
+                dt_clks += 1
+            else:
+                break
+        prev_ch = s["ch"]
+
+    assert dt_clks is not None and 48 <= dt_clks <= 52, f"bad deadtime clks: {dt_clks}"
+
+
+@cocotb.test()
+async def test_kickstart_boost(dut):
+    await init_dut(dut)
+
+    #rotor stopped, give small throttle=24 -> kickstart should boost to 96
+    dut.uio_in.value = 24
+    dut.ui_in.value = make_ui(hall=0b101, dir_in=0, arm=1, manual=1, fault_n=1)
+
+    #4.5ms is enough for fast kickstart ramp up to 96/256
+    await ClockCycles(dut.clk, 225000)
+    boosted_duty = await measure_pwm_duty(dut, bit_idx=0, cycles=2048)
+    assert 0.33 <= boosted_duty <= 0.42, f"kickstart didnt boost duty: {boosted_duty:.3f}"
+
+    #simulate rotor spinning so kickstart disarms and duty settles back to 24
+    dut.ui_in.value = make_ui(hall=0b100, dir_in=0, arm=1, manual=1, fault_n=1)
+    await ClockCycles(dut.clk, 25000)
+    dut.ui_in.value = make_ui(hall=0b110, dir_in=0, arm=1, manual=1, fault_n=1)
+    await ClockCycles(dut.clk, 350000)
+
+    settled_duty = await measure_pwm_duty(dut, bit_idx=2, cycles=2048)
+    assert 0.06 <= settled_duty <= 0.13, f"duty didnt settle after kickstart: {settled_duty:.3f}"
+
+
+@cocotb.test()
+async def test_auto_timing_advance(dut):
+    await init_dut(dut)
+
+    dut.uio_in.value = 160
+    cw_seq = [0b101, 0b100, 0b110, 0b010, 0b011, 0b001]
+
+    #spin fast at 300us per hall step (<400us => 15 deg advance = 75us early)
+    idx = 0
+    for _ in range(48):
+        dut.ui_in.value = make_ui(hall=cw_seq[idx], dir_in=0, arm=1, manual=1, fault_n=1)
+        await ClockCycles(dut.clk, 15000)
+        idx = (idx + 1) % 6
+
+    #enter 101 sector (normal: bl=1, cl=0; advanced to 100: cl=1, bl=0)
+    dut.ui_in.value = make_ui(hall=0b101, dir_in=0, arm=1, manual=1, fault_n=1)
+    await ClockCycles(dut.clk, 5000)
+    s_early = decode_uo(int(dut.uo_out.value))
+    assert s_early["bl"] == 1 and s_early["cl"] == 0, "commutated way too early"
+
+    #at 250us into 300us step (>225us threshold) phase C low should already turn on
+    await ClockCycles(dut.clk, 7500)
+    s_adv = decode_uo(int(dut.uo_out.value))
+    assert s_adv["cl"] == 1 and s_adv["bl"] == 0, "auto timing advance didnt trigger"
+
+
+@cocotb.test()
+async def test_active_brake(dut):
+    await init_dut(dut)
+
+    #spin motor at moderate speed (500us/step) with throttle=80
+    dut.uio_in.value = 80
+    cw_seq = [0b101, 0b100, 0b110, 0b010, 0b011, 0b001]
+    idx = 0
+    for _ in range(16):
+        dut.ui_in.value = make_ui(hall=cw_seq[idx], dir_in=0, arm=1, manual=1, fault_n=1)
+        await ClockCycles(dut.clk, 25000)
+        idx = (idx + 1) % 6
+
+    #cut throttle to 0 while keeping hall pulses going so motor_spinning stays 1
+    dut.uio_in.value = 0
+    for _ in range(15):
+        dut.ui_in.value = make_ui(hall=cw_seq[idx], dir_in=0, arm=1, manual=1, fault_n=1)
+        await ClockCycles(dut.clk, 25000)
+        idx = (idx + 1) % 6
+
+    #duty reached 0 while spinning -> all 3 low FETs should pulse at 25% brake pwm
+    al_hi = 0
+    bl_hi = 0
+    cl_hi = 0
+    for _ in range(2048):
+        await ClockCycles(dut.clk, 1)
+        uo = int(dut.uo_out.value)
+        assert_no_shoot_through(uo)
+        s = decode_uo(uo)
+        assert s["run"] == 0
+        assert s["ah"] == 0 and s["bh"] == 0 and s["ch"] == 0
+        al_hi += s["al"]
+        bl_hi += s["bl"]
+        cl_hi += s["cl"]
+
+    assert 0.20 <= (al_hi / 2048) <= 0.30, f"bad brake pwm duty: {al_hi/2048:.3f}"
+    assert al_hi == bl_hi == cl_hi, "all 3 low-side brake phases must match"
+
+
+@cocotb.test()
+async def test_safe_reverse_and_telemetry(dut):
+    await init_dut(dut)
+
+    #use rc mode so telemetry bits are visible on uio_out
+    await send_rc_pulse(dut, pulse_us=1600, hall=0b101, dir_in=0, arm=1)
+    await ClockCycles(dut.clk, 250000)
+    await send_rc_pulse(dut, pulse_us=1600, hall=0b101, dir_in=0, arm=1)
+    await ClockCycles(dut.clk, 350000)
+
+    telem = int(dut.uio_out.value)
+    assert ((telem >> 4) & 1) == 0, "dir_cur should be 0"
+    assert ((telem >> 5) & 1) == 0, "dir_pend should be 0"
+
+    #request reverse while spinning > dir_pend goes high until duty=0 + 2ms coast

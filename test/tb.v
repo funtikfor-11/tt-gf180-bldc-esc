@@ -179,6 +179,8 @@ tt_um_funtikfor_11_bldc_esc user_project (
             ch_acc <= ch_acc + ch_out;
             cl_acc <= cl_acc + cl_out;
 
+           
+
             if (clk_1us == 49) begin
                 clk_1us <= 0;
 
@@ -200,5 +202,140 @@ tt_um_funtikfor_11_bldc_esc user_project (
                 k_dir = 0.0;
 
                //Active phase pair voltage and torque factor
+               if (a_drv && b_drv && !c_drv) begin
+                    v_app = va - vb;
+                    k_dir = (ea - eb) * 0.5;
+                end else if (a_drv && c_drv && !b_drv) begin
+                    v_app = va - vc;
+                    k_dir = (ea - ec) * 0.5;
+                end else if (b_drv && c_drv && !a_drv) begin
+                    v_app = vb - vc;
+                    k_dir = (eb - ec) * 0.5;
+                end
+
+                //Phase current and rotor kinematics (dt = 1us)
+                if (k_dir != 0.0 || v_app != 0.0)
+                    i_ph = (v_app - KE_ELEC * omega_e * k_dir) / R_PH;
+                else
+                    i_ph = 0.0;
+
+                drag    = B_DRAG * omega_e;
+                omega_e = omega_e + (i_ph * k_dir - drag) * GAIN_ACCEL;
+                theta_e = wrap360(theta_e + omega_e);
+
+                //Comparator outputs vs virtual neutral and with small speed threshold
+                if ((omega_e > 0.002) || (omega_e < -0.002)) begin
+                    bemf_in[0] <= (ea >= 0.0); 
+                   //Phase A
+                    bemf_in[1] <= (eb >= 0.0); 
+                   //Phase B
+                    bemf_in[2] <= (ec >= 0.0); 
+                   //Phase C
+                end else begin
+                    bemf_in <= 3'b000;
+                end
+
+                ah_acc <= 0; al_acc <= 0;
+                bh_acc <= 0; bl_acc <= 0;
+                ch_acc <= 0; cl_acc <= 0;
+            end else begin
+                clk_1us <= clk_1us + 1;
+            end
+        end
+    end
+
+    //Monitor key transitions and RPM
+    reg prev_cl, prev_flt, prev_tach;
+    time last_tach_t;
+    integer step_us_meas, rpm_meas;
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            prev_cl <= 1'b0;
+            prev_flt <= 1'b0;
+            prev_tach <= 1'b0;
+            last_tach_t <= 0;
+        end else begin
+            prev_cl <= closed_loop;
+            prev_flt <= any_flt;
+            prev_tach <= tach_out;
+
+            if (closed_loop && !prev_cl)
+                $display("[%0t ms] >>> CLOSED-LOOP LOCKED (ST_RAMP -> ST_RUN)!", $time/1000000);
+           
+            if (!closed_loop && prev_cl)
+                $display("[%0t ms] <<< EXITED CLOSED-LOOP", $time/1000000);
+           
+            if (any_flt && !prev_flt)
+                $display("[%0t ms] !!! FAULT: err_code=%0d stall=%b", $time/1000000, err_c, stall_flt);
+
+            if (tach_out != prev_tach) begin
+                if (last_tach_t != 0) begin
+                    step_us_meas = ($time - last_tach_t) / 1000;
+                    if (step_us_meas > 0)
+                        rpm_meas = 10000000 / (step_us_meas * 7); 
+                   //6 steps * 7 pole pairs
+                end
+                last_tach_t <= $time;
+            end
+        end
+    end
+
+    //Test scenario
+   
+    initial begin
+        $dumpfile("tb_bldc_esc.vcd");
+        $dumpvars(0, tb_bldc_esc);
+
+        ena = 1'b1;
+        rst_n = 1'b0;
+        uio_in = 8'd0;
+        dir_in = 1'b0; 
+       //CW
+        arm_en  = 1'b0;
+        fault_n = 1'b1;
+
+        #1000;
+        rst_n = 1'b1;
+        $display("[0 ms] Reset released, arming at 1000us RC...");
+
+        //1 Safe arm (need valid 1000us RC pulse + arm_en=1)
+        arm_en = 1'b1;
+        rc_pulse_us = 1000;
+        #45_000_000; //45 ms (2+ RC frames)
+
+        //2 Mid throttle: align -> open-loop ramp - phase-synced handoff to ST_RUN
+        $display("[%0t ms] Throttle -> 1500us (mid)", $time/1000000);
+        rc_pulse_us = 1500;
+        #180_000_000; 
+       //180 ms
+        $display("[%0t ms] Mid throttle status: closed_loop=%b, step=%0d us, ~%0d RPM",
+                 $time/1000000, closed_loop, step_us_meas, rpm_meas);
+
+        //3 High throttle: test acceleration & auto timing advance
+        $display("[%0t ms] Throttle -> 1900us (high)", $time/1000000);
+        rc_pulse_us = 1900;
+        #80_000_000; 
+       //80 ms
+        $display("[%0t ms] High throttle status: closed_loop=%b, step=%0d us, ~%0d RPM",
+                 $time/1000000, closed_loop, step_us_meas, rpm_meas);
+
+        //4 Throttle cut - IDLE
+        $display("[%0t ms] Throttle -> 1000us (idle)", $time/1000000);
+        rc_pulse_us = 1000;
+        #40_000_000;
+
+        //5 External fault test
+        $display("[%0t ms] Triggering external fault_n=0", $time/1000000);
+        fault_n = 1'b0;
+        #1_000_000;
+        if (any_flt && !run_en && (err_c == 3'd1))
+            $display("[%0t ms] External fault check PASSED", $time/1000000);
+        else
+            $display("[%0t ms] External fault check FAILED!", $time/1000000);
+
+        $display("[%0t ms] Simulation complete.", $time/1000000);
+        $finish;
+    end
 
 endmodule
